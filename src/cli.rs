@@ -96,6 +96,17 @@ pub struct RemoteOpts {
     #[arg(long, action = ArgAction::SetTrue)]
     pub no_shell_env: bool,
 
+    /// Upload gitignored files, and let the lane mirror delete them.
+    ///
+    /// By default `.gitignore` and `.git/info/exclude` are rsync filters on the
+    /// upload and on the copy from the staging directory onto the lane. Ignored
+    /// files are not transferred, and `--delete` leaves them on the lane, so a
+    /// remote-only build output is not wiped and not sent again. Files that git
+    /// is tracking are still transferred. Copy-back is unchanged. Set
+    /// `gitignore = false` on the remote to make this the default.
+    #[arg(long, action = ArgAction::SetTrue)]
+    pub no_gitignore: bool,
+
     /// rsync exclude pattern for the upload, the lane mirror, and copy-back.
     ///
     /// Repeatable. A matched path is not transferred, and `--delete` leaves it

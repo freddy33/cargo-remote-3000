@@ -3,6 +3,7 @@
 
 mod cli;
 mod config;
+mod gitignore;
 mod lane;
 mod project;
 mod remote;
@@ -241,6 +242,7 @@ fn make_session<'a>(
         run_id: run_id.to_string(),
         wait_for_lane,
         upload_excludes: remote.exclude.clone(),
+        honor_gitignore: remote.gitignore,
         transfer_hidden: args.transfer_hidden,
         no_transfer_git: args.no_transfer_git,
         lock_timeout: remote.lock_timeout,

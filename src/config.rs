@@ -56,6 +56,10 @@ pub struct Remote {
     /// When true, import `PATH` from the remote user's login shell before `env`.
     pub shell_env: bool,
     pub exclude: Vec<String>,
+    /// When true, `.gitignore` and `.git/info/exclude` are rsync filters on the
+    /// upload and the lane mirror. Ignored paths are not transferred and are
+    /// not deleted on the lane. Tracked files are still transferred.
+    pub gitignore: bool,
     /// Independent build lane, or `None` for the shared default lane.
     pub lane: Option<String>,
     /// Toolchain for this invocation only; `None` leaves the server default and
@@ -91,6 +95,9 @@ struct PartialRemote {
     shell_env: Option<bool>,
     #[serde(default)]
     exclude: Vec<String>,
+    /// `false` uploads gitignored files again. Omitted means honor `.gitignore`.
+    #[serde(default)]
+    gitignore: Option<bool>,
     #[serde(default)]
     lane: Option<String>,
     #[serde(default)]
@@ -282,6 +289,11 @@ impl Config {
                 }
                 exclude
             },
+            gitignore: if opts.no_gitignore {
+                false
+            } else {
+                base.gitignore.unwrap_or(true)
+            },
             lane: opts.lane.clone().or_else(|| base.lane.clone()),
             // Resolved here, so every `Remote` in the program carries a
             // toolchain name that is safe to interpolate into the remote
@@ -338,6 +350,7 @@ static EMPTY_REMOTE: PartialRemote = PartialRemote {
     env: None,
     shell_env: None,
     exclude: Vec::new(),
+    gitignore: None,
     lane: None,
     toolchain: None,
     max_lanes: None,
@@ -373,6 +386,7 @@ impl PartialRemote {
         if !other.exclude.is_empty() {
             self.exclude = other.exclude;
         }
+        self.gitignore = other.gitignore.or(self.gitignore.take());
         self.lane = other.lane.or(self.lane.take());
         self.toolchain = other.toolchain.or(self.toolchain.take());
         self.max_lanes = other.max_lanes.or(self.max_lanes.take());
@@ -563,6 +577,39 @@ mod tests {
     }
 
     #[test]
+    fn gitignore_defaults_on_and_can_be_disabled() {
+        let conf = remote_from(
+            r#"
+            [[remote]]
+            host = "user@host"
+            "#,
+        );
+        assert!(conf.get_remote(&RemoteOpts::default()).unwrap().gitignore);
+
+        let conf = remote_from(
+            r#"
+            [[remote]]
+            host = "user@host"
+            gitignore = false
+            "#,
+        );
+        assert!(!conf.get_remote(&RemoteOpts::default()).unwrap().gitignore);
+
+        let opts = RemoteOpts {
+            no_gitignore: true,
+            ..Default::default()
+        };
+        let conf = remote_from(
+            r#"
+            [[remote]]
+            host = "user@host"
+            gitignore = true
+            "#,
+        );
+        assert!(!conf.get_remote(&opts).unwrap().gitignore);
+    }
+
+    #[test]
     fn env_accepts_a_list() {
         let conf = remote_from(
             r#"
@@ -735,6 +782,7 @@ mod tests {
             env: vec![],
             shell_env: true,
             exclude: vec![],
+            gitignore: true,
             lane: None,
             toolchain: None,
             max_lanes: DEFAULT_MAX_LANES,
@@ -755,6 +803,7 @@ mod tests {
             env: vec![],
             shell_env: true,
             exclude: vec![],
+            gitignore: true,
             lane: None,
             toolchain: None,
             max_lanes: DEFAULT_MAX_LANES,

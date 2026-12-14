@@ -70,6 +70,8 @@ pub struct Session<'a> {
     pub wait_for_lane: bool,
     /// Patterns to keep out of the upload.
     pub upload_excludes: Vec<String>,
+    /// Apply `.gitignore` to the upload and the lane mirror.
+    pub honor_gitignore: bool,
     pub transfer_hidden: bool,
     pub no_transfer_git: bool,
     /// Seconds to wait for a named lane before giving up.
@@ -183,17 +185,24 @@ impl Session<'_> {
         let staging = &self.stage_root;
         info!("Transferring sources to {}:{staging}", self.remote.host);
         let mut cmd = self.rsync_command();
-        // The stage is fresh for every run, but keep --delete so a retry after a
-        // crashed upload cannot leave a stale file behind and have it compiled.
-        // Excluded paths are left in place: rsync does not delete them unless
-        // `--delete-excluded` is set, and this command never sets it.
+        // The stage directory is new every run, so a plain rsync would send the
+        // whole tree. `--link-dest` (added by the remote shell when a lane of
+        // this project already exists) hard-links unchanged files from that
+        // lane into the stage. The bytes stay on the build host. A changed
+        // file is still sent, and the lane itself is not written: rsync only
+        // creates links in the stage, and it does not update files in place.
+        // `--delete` remains so a retry after a crashed upload cannot leave a
+        // stale file behind and have it compiled. Excluded paths are left in
+        // place: rsync does not delete them unless `--delete-excluded` is set,
+        // and this command never sets it.
         cmd.arg("--delete");
         cmd.args(self.upload_filter_args()?);
 
         // rsync runs the destination path through the remote shell, so the
-        // directory has to exist before the transfer starts.
+        // directory has to exist before the transfer starts. The same shell
+        // snippet turns on `--link-dest` only for lanes that are already there.
         cmd.arg("--rsync-path")
-            .arg(format!("mkdir -p {} && rsync", shell_quote(staging)));
+            .arg(upload_rsync_path(staging, &self.lane, &self.project_hash));
         cmd.arg(format!("{}/", self.project_root.display()));
         cmd.arg(format!("{}:{}", self.remote.host, staging));
 
@@ -446,13 +455,19 @@ impl Session<'_> {
         // Move the stage into the lane. This is the only mutation of a shared
         // tree, and it runs under the lease above.
         //
-        // User excludes are repeated here, not only on the upload. The stage was
-        // built without those paths, so a mirror `--delete` that did not exclude
-        // them would remove the copies that already live on the lane (a remote
-        // `coil_cache/`, for example). `--delete` still removes everything else
-        // that the stage does not have.
-        let mirror =
-            lane_mirror_rsync(&self.stage_root, root, &self.upload_excludes, self.verbose)?;
+        // User excludes and gitignore rules are repeated here, not only on the
+        // upload. The stage was built without those paths, so a mirror
+        // `--delete` that did not exclude them would remove the copies that
+        // already live on the lane (a remote `coil_cache/`, or a simulation
+        // result that has not been pulled home yet). `--delete` still removes
+        // a source file that is not excluded and is absent from the stage.
+        let mirror = lane_mirror_rsync(
+            &self.stage_root,
+            root,
+            &self.upload_excludes,
+            &self.gitignore_filters(),
+            self.verbose,
+        )?;
         script.push_str(&format!(
             "if ! {mirror}; then echo {msg} >&2; exit 4; fi; rm -rf {stage}; ",
             stage = shell_quote(&self.stage_root),
@@ -602,7 +617,31 @@ impl Session<'_> {
             args.push(".git".to_string());
         }
         args.extend(self.user_exclude_args()?);
+        // After the built-in and user excludes, so `target/`, hidden files, and
+        // `-x` still win over a gitignore negation. The rules themselves put
+        // tracked files before ignore patterns.
+        args.extend(self.gitignore_filters());
         Ok(args)
+    }
+
+    /// Gitignore rules for the upload and the lane mirror.
+    ///
+    /// Copy-back does not use them: a requested `../simulations` still comes
+    /// home. An empty list is the previous transfer set (`--no-gitignore`, or a
+    /// tree with no ignore files).
+    fn gitignore_filters(&self) -> Vec<String> {
+        if !self.honor_gitignore {
+            return Vec::new();
+        }
+        let filters = crate::gitignore::filter_args(self.project_root);
+        if !filters.is_empty() {
+            debug!(
+                "applying {} gitignore rules from {}",
+                filters.len() / 2,
+                self.project_root.display()
+            );
+        }
+        filters
     }
 
     /// rsync filter arguments for copy-back.
@@ -683,6 +722,7 @@ fn lane_mirror_rsync(
     stage: &str,
     root: &str,
     excludes: &[String],
+    gitignore_filters: &[String],
     verbose: bool,
 ) -> Result<String> {
     let mut cmd = String::from("rsync -a --partial");
@@ -696,12 +736,65 @@ fn lane_mirror_rsync(
         cmd.push_str(" --exclude=");
         cmd.push_str(&shell_quote_literal(pattern));
     }
+    // Same gitignore rules as the upload. They are excludes and includes, so a
+    // remote-only ignored output is not deleted and a tracked file inside an
+    // ignored directory is still copied.
+    append_gitignore_filters(&mut cmd, gitignore_filters)?;
     cmd.push(' ');
     cmd.push_str(&shell_quote(stage));
     cmd.push_str("/ ");
     cmd.push_str(&shell_quote(root));
     cmd.push('/');
     Ok(cmd)
+}
+
+/// Append `--filter=...` pairs to the remote mirror command.
+fn append_gitignore_filters(cmd: &mut String, filters: &[String]) -> Result<()> {
+    let mut iter = filters.iter();
+    while let Some(flag) = iter.next() {
+        let Some(rule) = iter.next() else {
+            bail!("internal error: gitignore filter flag without a rule");
+        };
+        if flag != "--filter" {
+            bail!("internal error: gitignore filter flag {flag:?}");
+        }
+        validate_exclude_pattern(rule)?;
+        cmd.push_str(" --filter=");
+        cmd.push_str(&shell_quote_literal(rule));
+    }
+    Ok(())
+}
+
+/// Remote rsync command that creates the stage and reuses warm lane trees.
+///
+/// `--link-dest` is relative to the stage (`incoming/<hash>/<run>` →
+/// `lanes/<name>/<hash>`). The shell adds one per existing lane of this
+/// project, the lane this build will try first, then any other lane whose name
+/// is safe to interpolate. A missing lane is skipped, so the first build of a
+/// project still uploads the tree and does not warn. Unchanged files are
+/// hard-linked on the host; rsync copies them locally when the stage and the
+/// lane are on different filesystems. Either way the file bytes are not sent
+/// again.
+fn upload_rsync_path(stage: &str, lane: &str, project_hash: &str) -> String {
+    let staging = shell_quote(stage);
+    if !shell_safe_component(lane) || !shell_safe_component(project_hash) {
+        return format!("mkdir -p {staging} && rsync");
+    }
+    // One line: the remote command is a single ssh argument, and a newline
+    // would split the logs that record it.
+    format!(
+        "mkdir -p {staging} && rsync $(prefer={lane}; hash={project_hash}; dest={staging}; lanes=\"$dest/../../../lanes\"; n=0; rel=../../../lanes/$prefer/$hash; if [ -d \"$dest/$rel\" ]; then printf ' --link-dest=%s' \"$rel\"; n=$((n+1)); fi; if [ -d \"$lanes\" ]; then for d in \"$lanes\"/*; do [ \"$n\" -ge 32 ] && break; [ -d \"$d\" ] || continue; name=${{d##*/}}; [ \"$name\" = \"$prefer\" ] && continue; case $name in ''|.*|*[!A-Za-z0-9._-]*) continue ;; esac; case $name in [A-Za-z0-9]*) ;; *) continue ;; esac; rel=../../../lanes/$name/$hash; if [ -d \"$dest/$rel\" ]; then printf ' --link-dest=%s' \"$rel\"; n=$((n+1)); fi; done; fi)"
+    )
+}
+
+/// Lane names and project hashes are interpolated into the remote shell unquoted.
+fn shell_safe_component(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    match bytes.next() {
+        Some(first) if first.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+    value.len() <= 64 && bytes.all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 /// Import `PATH` from the remote user's own login shell, then return to this script.
@@ -981,6 +1074,7 @@ mod tests {
             run_id: "run-1".to_string(),
             wait_for_lane: false,
             upload_excludes: vec![],
+            honor_gitignore: true,
             transfer_hidden: false,
             no_transfer_git: false,
             lock_timeout: 3600,
@@ -1347,6 +1441,7 @@ mod tests {
             stage.to_str().unwrap(),
             lane.to_str().unwrap(),
             excludes,
+            &[],
             false,
         )
         .unwrap();
@@ -1636,11 +1731,11 @@ mod tests {
         assert!(verbose.contains("--progress"), "{verbose}");
 
         let quiet_mirror =
-            lane_mirror_rsync("/stage", "/lane", &["coil_cache/".into()], false).unwrap();
+            lane_mirror_rsync("/stage", "/lane", &["coil_cache/".into()], &[], false).unwrap();
         assert!(quiet_mirror.starts_with("rsync -a --partial --delete "));
         assert!(!quiet_mirror.contains("--progress"), "{quiet_mirror}");
         let verbose_mirror =
-            lane_mirror_rsync("/stage", "/lane", &["coil_cache/".into()], true).unwrap();
+            lane_mirror_rsync("/stage", "/lane", &["coil_cache/".into()], &[], true).unwrap();
         assert!(
             verbose_mirror.contains("rsync -a --partial --progress --delete "),
             "{verbose_mirror}"
@@ -1997,6 +2092,340 @@ mod tests {
             Some(1),
             "a missing path is 'not a directory', not a confinement failure: {}",
             String::from_utf8_lossy(&not_dir.stderr)
+        );
+    }
+
+    fn literal_data(stats: &str) -> u64 {
+        let line = stats
+            .lines()
+            .find(|line| line.trim_start().starts_with("Literal data:"))
+            .unwrap_or_else(|| panic!("no literal data in {stats}"));
+        line.chars()
+            .filter(|ch| ch.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .unwrap()
+    }
+
+    fn total_sent(stats: &str) -> u64 {
+        let line = stats
+            .lines()
+            .find(|line| line.trim_start().starts_with("Total bytes sent:"))
+            .unwrap_or_else(|| panic!("no total bytes sent in {stats}"));
+        line.chars()
+            .filter(|ch| ch.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .unwrap()
+    }
+
+    /// A stand-in for ssh that runs the remote command through a shell, which is
+    /// what OpenSSH does with the joined remote argv.
+    fn local_ssh(path: &std::path::Path) {
+        std::fs::write(path, "#!/bin/sh\nhost=$1\nshift\nexec sh -c \"$*\"\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn upload_with_stats(
+        session: &Session<'_>,
+        ssh: &std::path::Path,
+        stage: &std::path::Path,
+    ) -> String {
+        std::fs::create_dir_all(stage).unwrap();
+        let mut cmd = Command::new("rsync");
+        cmd.args(["-a", "--partial", "--delete", "--stats", "--safe-links"])
+            .arg("--rsync-path")
+            .arg(upload_rsync_path(
+                stage.to_str().unwrap(),
+                &session.lane,
+                &session.project_hash,
+            ))
+            .arg("-e")
+            .arg(ssh)
+            .args(session.upload_filter_args().unwrap())
+            .arg(format!("{}/", session.project_root.display()))
+            .arg(format!("ignored:{}/", stage.display()));
+        let output = cmd.output().expect("rsync");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "upload failed: {stderr}\n{stdout}");
+        stdout
+    }
+
+    #[test]
+    fn the_upload_shell_is_one_line_and_skips_an_unsafe_lane_name() {
+        let path = upload_rsync_path("/tmp/remote-builds/incoming/abc/run1", "default", "abc");
+        assert!(!path.contains('\n'), "{path}");
+        assert!(path.contains("--link-dest=%s"), "{path}");
+        assert!(path.contains("../../../lanes/$prefer/$hash"), "{path}");
+        let check = Command::new("sh")
+            .args(["-n", "-c", &path])
+            .output()
+            .unwrap();
+        assert!(
+            check.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+
+        let plain = upload_rsync_path("/tmp/stage", "not a lane", "abc");
+        assert!(!plain.contains("link-dest"), "{plain}");
+        assert!(plain.starts_with("mkdir -p /tmp/stage && rsync"), "{plain}");
+    }
+
+    #[test]
+    fn a_warm_lane_keeps_unchanged_bytes_off_the_wire() {
+        use std::os::unix::fs::MetadataExt;
+        if !linux_rsync() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        let temp = dir.path().join("remote-builds");
+        let hash = "abc";
+        let lane = temp.join("lanes/default").join(hash);
+        let other = temp.join("lanes/other").join(hash);
+        let stage = temp.join("incoming").join(hash).join("run1");
+        write_file(&proj.join("src/lib.rs"), "fn demo() {}\n");
+        write_file(&proj.join(".gitignore"), "simulations/**/*\n");
+        let blob = vec![7u8; 1024 * 1024];
+        std::fs::write(proj.join("data.bin"), &blob).unwrap();
+        write_file(
+            &proj.join("simulations/scene/result.bin"),
+            &"x".repeat(1024 * 1024),
+        );
+        // Same bytes and mtimes as a previous rsync -a would have left.
+        std::fs::create_dir_all(lane.parent().unwrap()).unwrap();
+        let seeded = Command::new("rsync")
+            .args([
+                "-a",
+                &format!("{}/", proj.display()),
+                &format!("{}/", lane.display()),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            seeded.status.success(),
+            "seed failed: {}",
+            String::from_utf8_lossy(&seeded.stderr)
+        );
+        write_file(
+            &lane.join("simulations/scene/only_remote.txt"),
+            "not pulled yet\n",
+        );
+        let before = std::fs::read(lane.join("data.bin")).unwrap();
+        let before_inode = std::fs::metadata(lane.join("data.bin")).unwrap();
+
+        let mut session = session(&proj);
+        session.lane = "default".to_string();
+        session.project_hash = hash.to_string();
+        session.stage_root = stage.display().to_string();
+
+        let ssh = dir.path().join("ssh");
+        local_ssh(&ssh);
+        let stats = upload_with_stats(&session, &ssh, &stage);
+        let literal = literal_data(&stats);
+        let sent = total_sent(&stats);
+        assert_eq!(
+            literal, 0,
+            "unchanged files must not send file bytes; sent {sent}: {stats}"
+        );
+        assert!(
+            sent < 20_000,
+            "file list only, not the megabyte payload; sent {sent}"
+        );
+        assert!(!stage.join("simulations/scene/result.bin").exists());
+        assert!(!stage.join("simulations/scene/only_remote.txt").exists());
+        assert_eq!(std::fs::read(lane.join("data.bin")).unwrap(), before);
+        assert_eq!(
+            std::fs::metadata(lane.join("data.bin"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            before_inode.modified().unwrap()
+        );
+        assert_eq!(
+            std::fs::metadata(stage.join("data.bin")).unwrap().ino(),
+            std::fs::metadata(lane.join("data.bin")).unwrap().ino(),
+            "unchanged file is a hard link to the warm lane"
+        );
+        assert_eq!(
+            read_file(&lane.join("simulations/scene/only_remote.txt")),
+            "not pulled yet\n"
+        );
+
+        // A one-byte edit of the large file is a delta against the lane, not a
+        // second copy of the megabyte.
+        let mut edited = blob.clone();
+        edited[0] = 8;
+        std::fs::write(proj.join("data.bin"), &edited).unwrap();
+        // Same length as the lane copy, so a same-second mtime would make rsync
+        // skip the file. A newer stamp forces the delta check.
+        let stamped = Command::new("touch")
+            .args(["-d", "+2 seconds"])
+            .arg(proj.join("data.bin"))
+            .status()
+            .unwrap();
+        assert!(stamped.success());
+        let stage_edit = temp.join("incoming").join(hash).join("run2");
+        let edit_stats = upload_with_stats(&session, &ssh, &stage_edit);
+        let edit_literal = literal_data(&edit_stats);
+        assert!(
+            edit_literal > 0 && edit_literal < 100_000,
+            "one-byte edit literal {edit_literal}, sent {}",
+            total_sent(&edit_stats)
+        );
+        assert_eq!(std::fs::read(lane.join("data.bin")).unwrap(), before);
+
+        // No lane at all: the payload is sent, and the ignored tree is not.
+        std::fs::remove_dir_all(temp.join("lanes")).unwrap();
+        let stage_cold = temp.join("incoming").join(hash).join("run3");
+        let cold = upload_with_stats(&session, &ssh, &stage_cold);
+        assert!(
+            literal_data(&cold) > 900_000,
+            "cold upload literal {}",
+            literal_data(&cold)
+        );
+        assert!(stage_cold.join("data.bin").exists());
+        assert!(stage_cold.join("src/lib.rs").exists());
+        assert!(!stage_cold.join("simulations/scene/result.bin").exists());
+
+        // Another lane of the same project is a valid basis when `default` is absent.
+        std::fs::create_dir_all(&other).unwrap();
+        let restore = Command::new("rsync")
+            .args([
+                "-a",
+                &format!("{}/", proj.display()),
+                &format!("{}/", other.display()),
+            ])
+            .output()
+            .unwrap();
+        assert!(restore.status.success());
+        // The project file was edited; put the lane copy back in sync so the
+        // basis matches, then confirm the preferred-missing scan still hits.
+        std::fs::copy(other.join("data.bin"), proj.join("data.bin")).unwrap();
+        // Match mtimes. `cp` without -a does not.
+        let synced = Command::new("touch")
+            .arg("-r")
+            .arg(other.join("data.bin"))
+            .arg(proj.join("data.bin"))
+            .status()
+            .unwrap();
+        assert!(synced.success());
+        let stage_other = temp.join("incoming").join(hash).join("run4");
+        let from_other = upload_with_stats(&session, &ssh, &stage_other);
+        assert_eq!(
+            literal_data(&from_other),
+            0,
+            "a sibling lane is a link-dest basis: {from_other}"
+        );
+        assert_eq!(
+            std::fs::metadata(stage_other.join("data.bin"))
+                .unwrap()
+                .ino(),
+            std::fs::metadata(other.join("data.bin")).unwrap().ino()
+        );
+    }
+
+    #[test]
+    fn the_lane_mirror_keeps_gitignored_results_and_deletes_stale_sources() {
+        if !linux_rsync() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        let stage = dir.path().join("stage");
+        let lane = dir.path().join("lane");
+        write_file(&proj.join(".gitignore"), "simulations/**/*\n");
+        write_file(&proj.join("src/lib.rs"), "new code from the client\n");
+        write_file(
+            &proj.join("simulations/scene/local-only.bin"),
+            "do not upload\n",
+        );
+        let session = session(&proj);
+        let filters = session.upload_filter_args().unwrap();
+        assert!(
+            filters.iter().any(|arg| arg.contains("simulations")),
+            "{filters:?}"
+        );
+        run_rsync(&filters, &proj, &stage);
+        assert!(!stage.join("simulations/scene/local-only.bin").exists());
+        assert_eq!(
+            read_file(&stage.join("src/lib.rs")),
+            "new code from the client\n"
+        );
+
+        write_file(&lane.join("src/lib.rs"), "old\n");
+        write_file(&lane.join("src/removed.rs"), "gone from the client\n");
+        write_file(&lane.join("simulations/scene/only_remote.txt"), "keep me\n");
+        write_file(
+            &lane.join("simulations/scene/local-only.bin"),
+            "remote copy\n",
+        );
+
+        let script = lane_mirror_rsync(
+            stage.to_str().unwrap(),
+            lane.to_str().unwrap(),
+            &session.upload_excludes,
+            &session.gitignore_filters(),
+            false,
+        )
+        .unwrap();
+        assert!(script.contains("--filter="), "{script}");
+        assert!(script.contains("simulations"), "{script}");
+        let output = Command::new("sh").arg("-c").arg(&script).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{script}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            read_file(&lane.join("src/lib.rs")),
+            "new code from the client\n"
+        );
+        assert!(!lane.join("src/removed.rs").exists());
+        assert_eq!(
+            read_file(&lane.join("simulations/scene/only_remote.txt")),
+            "keep me\n"
+        );
+        assert_eq!(
+            read_file(&lane.join("simulations/scene/local-only.bin")),
+            "remote copy\n",
+            "an ignored file is not copied over the lane and is not deleted"
+        );
+    }
+
+    #[test]
+    fn copy_back_does_not_apply_gitignore_and_the_flag_turns_it_off() {
+        if !linux_rsync() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        write_file(&proj.join(".gitignore"), "simulations/**/*\n");
+        write_file(&proj.join("src/lib.rs"), "fn demo() {}\n");
+        write_file(&proj.join("simulations/scene/result.bin"), "output\n");
+        let mut session = session(&proj);
+        let upload = session.upload_filter_args().unwrap();
+        assert!(upload.iter().any(|arg| arg.contains("simulations")));
+        let copy = session.copy_back_filter_args().unwrap();
+        assert!(
+            !copy.iter().any(|arg| arg.contains("simulations")),
+            "{copy:?}"
+        );
+
+        session.honor_gitignore = false;
+        let off = session.upload_filter_args().unwrap();
+        assert!(
+            !off.iter().any(|arg| arg.contains("simulations")),
+            "{off:?}"
+        );
+        let stage = dir.path().join("stage");
+        run_rsync(&off, &proj, &stage);
+        assert_eq!(
+            read_file(&stage.join("simulations/scene/result.bin")),
+            "output\n"
         );
     }
 }
