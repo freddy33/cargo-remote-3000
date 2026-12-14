@@ -6,6 +6,17 @@ Earlier releases are recorded by their git tags (`v0.1.0` … `v0.4.0`).
 
 ### Fixed
 
+- A rerun no longer uploads the whole tree into an empty staging directory.
+  Unchanged files are hard-linked on the build host from an existing lane of
+  the same project (`rsync --link-dest`). A one-byte edit of a large file is
+  transferred as a delta. The first build, with no lane yet, still sends the
+  sources. The lane is not modified until the build holds its lock.
+- `.gitignore` and `.git/info/exclude` apply to the upload and to the lane
+  mirror. Ignored files are not uploaded, and `rsync --delete` leaves them on
+  the lane, so a remote-only output is not wiped. Tracked files are still
+  transferred. Copy-back is unchanged. `--no-gitignore` and `gitignore = false`
+  restore the previous transfer set; the warm-lane hard links stay.
+
 - Exclude patterns from `-x` and from `exclude` in the config are applied to the
   lane mirror and to copy-back, not only to the upload. `rsync --delete` still
   removes other files that are gone from the source, and it leaves an excluded

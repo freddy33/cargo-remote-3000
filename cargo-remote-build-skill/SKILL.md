@@ -136,7 +136,11 @@ keep in sync and nothing to switch before a build.
   apply to the upload, to the lane mirror, and to copy-back. Other missing files
   are still deleted. `exclude = ["coil_cache/"]` leaves a directory of that name
   alone at the project root and at `target/coil_cache`. Passing `-x` replaces
-  the config list. Pin the lane (`lane` in the config, or `--lane default`); an
+  the config list. `.gitignore` and `.git/info/exclude` also apply to the upload
+  and the lane mirror (not to copy-back): ignored outputs are not uploaded and
+  are not deleted on the lane, while tracked files still are. `--no-gitignore`
+  or `gitignore = false` turns that off. Unchanged files are hard-linked from
+  the warm lane, so a rerun does not send the tree again. Pin the lane (`lane` in the config, or `--lane default`); an
   unnamed build that finds `default` busy moves to `default-2` and will not see
   that cache. The tree is `<temp_dir>/lanes/<lane>/<16-digit-hex>/`, not the
   decimal directory used by cargo-remote 0.2.0. Print it with

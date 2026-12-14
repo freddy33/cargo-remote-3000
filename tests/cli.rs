@@ -509,6 +509,51 @@ fn sources_are_uploaded_with_the_expected_excludes() {
     assert!(rsync.contains("--exclude .*"), "{rsync}");
     // Issue #4: user supplied exclude patterns are forwarded.
     assert!(rsync.contains("--exclude assets/"), "{rsync}");
+    // The stage is empty, so unchanged files are hard-linked from a warm lane
+    // on the build host instead of being sent again.
+    assert!(rsync.contains("link-dest"), "{rsync}");
+    assert!(rsync.contains("mkdir -p"), "{rsync}");
+}
+
+#[test]
+fn gitignore_filters_the_upload_and_the_lane_mirror_but_not_copy_back() {
+    let harness = Harness::new();
+    std::fs::write(
+        harness.project_dir().join(".gitignore"),
+        "simulations/**/*\n",
+    )
+    .unwrap();
+    assert_success(&harness.run(&["-H", "user@build-host", "-c", "build"]));
+
+    let upload = harness.rsync_command(0);
+    assert!(upload.contains("link-dest"), "{upload}");
+    assert!(
+        upload.contains("--filter") && upload.contains("simulations"),
+        "{upload}"
+    );
+    let copy_back = harness.rsync_command(1);
+    assert!(
+        !copy_back.contains("simulations"),
+        "copy-back is not a gitignore transfer: {copy_back}"
+    );
+    let ssh = harness.ssh_command();
+    assert!(ssh.contains("--filter="), "{ssh}");
+    assert!(ssh.contains("simulations"), "{ssh}");
+
+    let off = Harness::new();
+    std::fs::write(off.project_dir().join(".gitignore"), "simulations/**/*\n").unwrap();
+    assert_success(&off.run(&["-H", "user@build-host", "--no-gitignore", "build"]));
+    let upload = off.rsync_command(0);
+    assert!(upload.contains("link-dest"), "{upload}");
+    assert!(
+        !upload.contains("--filter"),
+        "--no-gitignore keeps the old transfer set: {upload}"
+    );
+    assert!(
+        !off.ssh_command().contains("--filter="),
+        "{}",
+        off.ssh_command()
+    );
 }
 
 #[test]

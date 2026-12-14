@@ -197,6 +197,7 @@ command name is never mistaken for the copy-back path.
 | --- | --- | --- |
 | `-t, --temp-dir <DIR>` | `~/remote-builds` | Remote directory holding per-project build dirs |
 | `-x, --exclude <PATTERN>` | config `exclude` | rsync exclude for the upload, the lane mirror, and copy-back. Repeatable. `-x` replaces the config list |
+| `--no-gitignore` | gitignore on | Upload gitignored files, and let the lane mirror delete them. `gitignore = false` in the config does the same |
 | `--transfer-hidden` | off | Upload dotfiles, including `.git` |
 | `--no-transfer-git` | off | Never upload `.git`, even with `--transfer-hidden` |
 
@@ -361,6 +362,26 @@ merged config list is used. A project `exclude` replaces the user-level list
 for that remote when it is non-empty. Patterns are quoted for the remote shell
 and rejected when they contain control characters. An empty pattern is rejected.
 
+### Gitignored outputs
+
+`.gitignore` files in the uploaded tree, and `.git/info/exclude` when the
+project is a git checkout, are rsync filters on the upload and on the lane
+mirror. A matching path is not uploaded. `--delete` does not remove it from the
+lane, so a result that exists only on the build host (a new file under
+`simulations/`, for example) survives until something pulls it home. A file git
+is tracking is still transferred when it matches a pattern, which is how a
+force-added `simulations/README.md` keeps updating.
+
+Copy-back does not use these rules. `--copy-back=../simulations` still syncs
+that directory. Hidden files stay excluded unless `--transfer-hidden` is set,
+even if a gitignore negation would have included them. The global
+`core.excludesFile` is not read.
+
+`--no-gitignore`, or `gitignore = false` on the remote, restores the previous
+transfer set: everything except `target/`, hidden files, and `-x` / `exclude`.
+Unchanged files are still not sent again; that part does not depend on
+gitignore.
+
 `coil_cache/` is not special to the tool. It is the pattern to use when a
 directory of that name must be left alone wherever it sits, including a
 project-root `coil_cache/` and `target/coil_cache/`. The trailing slash limits
@@ -519,18 +540,24 @@ Each run then does four things:
    lane, never with a wait.
 2. **Upload** — `rsync --delete` the project tree into
    `<temp_dir>/incoming/<hash>/<run-id>/`, skipping `target/`, hidden files
-   (unless `--transfer-hidden`) and any exclude patterns. Excluded files already
-   on the destination are not deleted. rsync shells out to ssh with the same
-   port, identity file and options you passed. The stage is outside every lane,
-   so concurrent uploads cannot overwrite each other and a build that changes
-   lanes keeps its upload.
+   (unless `--transfer-hidden`), gitignored files, and any exclude patterns.
+   The stage directory is new every run. When a lane of this project already
+   exists, the remote rsync hard-links unchanged files from that lane into the
+   stage (`--link-dest`), so those bytes stay on the build host. A changed file
+   is still sent. The lane is not written during the upload; it is only read.
+   The first build of a project, with no lane yet, sends the tree. Excluded
+   paths already on a destination are not deleted. rsync shells out to ssh with
+   the same port, identity file and options you passed. The stage is outside
+   every lane, so concurrent uploads cannot overwrite each other and a build
+   that changes lanes keeps its upload.
 3. **Build** — one ssh invocation running a small POSIX shell script that takes an
    exclusive `flock` on the lane, mirrors the stage into it with `rsync
-   --delete` (again skipping `target/` and the same exclude patterns, so a remote
-   cache that was never uploaded is not removed), sources the `env` scripts,
-   selects the toolchain for that process only, `cd`s into the crate and runs
-   `cargo <command> <args>`. Arguments and exclude patterns are shell-quoted, and
-   the build's exit status is propagated back to your shell.
+   --delete` (skipping `target/`, the same exclude patterns, and the same
+   gitignore rules, so a remote cache or a not-yet-pulled output is not
+   removed), sources the `env` scripts, selects the toolchain for that process
+   only, `cd`s into the crate and runs `cargo <command> <args>`. Arguments and
+   exclude patterns are shell-quoted, and the build's exit status is propagated
+   back to your shell.
 4. **Copy back** — optionally `rsync --delete` the target directory (or one path
    in it) home, skipping `deps/`, `build/`, `.fingerprint/`, `incremental/`, and
    the same exclude patterns. A pattern such as `coil_cache/` therefore does not
@@ -574,10 +601,13 @@ Anything after it is forwarded to the remote cargo, including flags like
 
 **Builds are slow and rsync transfers huge amounts of data**
 
-Hidden files and `target` are skipped by default. Use `-x` for large binary
-assets, `--no-transfer-git` with `--transfer-hidden` to keep `.git` local, and
+Unchanged files are hard-linked from the warm lane on the build host, so a
+rerun with no edits sends the file list and not the tree. Gitignored outputs
+are not uploaded and are not deleted on the lane. Hidden files and `target`
+are skipped as well. Use `-x` for large binary assets that are not gitignored,
+`--no-transfer-git` with `--transfer-hidden` to keep `.git` local, and
 `-c=path/to/one/artifact` instead of `-c` to avoid pulling the whole target
-directory back.
+directory back. The first build of a project still uploads the sources.
 
 **macOS rsync errors on an unknown option**
 
